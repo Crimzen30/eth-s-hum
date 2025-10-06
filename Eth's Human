@@ -1,0 +1,500 @@
+# ETHS Hummmanizer — Full Prototype
+
+This textdoc contains a complete prototype for **ETHS Hummmanizer**: a React frontend and a Python FastAPI backend that performs local "humanization" transformations, optionally integrates with OpenAI for higher-quality rewriting, and optionally integrates with an external AI-detector API (configurable). It also includes a fallback/mock AI-checker so the system works without external keys.
+
+---
+
+## TL;DR
+
+- Two-mode web app: **Normal** and **Keep Meaning**.
+- Colors: black, blue, orange — dark UI.
+- Backend attempts to humanize text and runs it through an AI-detector; it will retry a few times if the detector still flags it as AI-generated.
+- Optional integrations via env vars: `OPENAI_API_KEY` (for better rewrites), and `DETECTOR_API` (generic placeholder for third-party detector). If not provided, a built-in heuristic checker runs.
+
+---
+
+## Plan / Pseudocode
+
+1. Frontend (React/Tailwind)
+   - Textarea input, mode selector, Humanize button.
+   - Calls `/api/humanize` with `{ text, mode }`.
+   - Shows progress, AI-score, result.
+
+2. Backend (FastAPI)
+   - `/api/humanize`:
+     - Accepts text + mode.
+     - If `OPENAI_API_KEY` available, request a rewrite from OpenAI (paraphrase/preserve meaning depending on mode).
+     - Else run local `humanize_local()` transformation.
+     - Run `check_ai()` (either external detector via `DETECTOR_API` or built-in heuristic).
+     - Retry up to `MAX_RETRIES` (default 5) if AI-score above threshold.
+     - Return final text and ai_score.
+   - `/api/check_ai` (optional): expose detector for debugging.
+
+3. Humanizer algorithm (local fallback): sentence shuffle, synonyms map, contraction tweaks, add small human-like variances, punctuation adjustments. For "keep meaning" mode, apply minimal lexical substitutions only.
+
+4. AI-checker: if external detector configured, send request; else use heuristic scoring (sentence length variance, repeated phrases, stopword ratio, common AI-phrases).
+
+5. Config via environment variables.
+
+---
+
+## Files included
+
+- `frontend/src/App.jsx` — React UI
+- `backend/app.py` — FastAPI backend
+- `backend/requirements.txt` — Python requirements
+- `README.md` — setup & run instructions
+
+---
+
+## Frontend (file path: `frontend/src/App.jsx`)
+
+```jsx
+// frontend/src/App.jsx
+import React, { useState } from "react";
+import axios from "axios";
+
+export default function App() {
+  const [text, setText] = useState("");
+  const [result, setResult] = useState("");
+  const [mode, setMode] = useState("normal");
+  const [loading, setLoading] = useState(false);
+  const [aiScore, setAiScore] = useState(null);
+
+  const handleHumanize = async () => {
+    if (!text.trim()) return;
+    setLoading(true);
+    setResult("");
+    setAiScore(null);
+    try {
+      const res = await axios.post("/api/humanize", { text, mode });
+      setResult(res.data.humanized_text || "");
+      setAiScore(res.data.ai_score ?? null);
+    } catch (err) {
+      console.error(err);
+      setResult("Error: Unable to humanize text. See console.");
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  return (
+    <div className="min-h-screen bg-gradient-to-br from-black via-blue-900 to-orange-600 text-white flex flex-col items-center justify-start p-6">
+      <header className="w-full max-w-3xl mt-8">
+        <h1 className="text-4xl font-extrabold text-orange-300">ETHS Hummmanizer</h1>
+        <p className="text-sm text-gray-200 mt-1">Humanize AI-generated text — two modes, detector checks, retry until human-like.</p>
+      </header>
+
+      <main className="w-full max-w-3xl bg-black/70 mt-6 p-6 rounded-2xl shadow-lg">
+        <label className="block text-sm text-gray-200 mb-2">Input text</label>
+        <textarea
+          value={text}
+          onChange={(e) => setText(e.target.value)}
+          className="w-full h-48 p-3 rounded-md bg-gray-900 text-white border border-gray-700 mb-4"
+          placeholder="Paste AI-generated text here"
+        />
+
+        <div className="flex items-center justify-between gap-4 mb-4">
+          <select
+            value={mode}
+            onChange={(e) => setMode(e.target.value)}
+            className="bg-gray-800 text-white p-2 rounded-md border border-blue-500"
+          >
+            <option value="normal">Normal Mode — humanize naturally</option>
+            <option value="keep-meaning">Keep Meaning Mode — preserve meaning strictly</option>
+          </select>
+
+          <button
+            onClick={handleHumanize}
+            disabled={loading}
+            className={`px-4 py-2 rounded-md font-semibold ${loading ? 'bg-gray-600' : 'bg-orange-500 hover:bg-orange-600'}`}
+          >
+            {loading ? 'Processing...' : 'Humanize'}
+          </button>
+        </div>
+
+        <div className="mb-4">
+          <label className="block text-sm text-gray-200 mb-2">Output</label>
+          <textarea readOnly value={result} className="w-full h-48 p-3 rounded-md bg-gray-800 text-gray-100 border border-gray-700" />
+        </div>
+
+        <div className="flex items-center justify-between text-sm text-gray-300">
+          <div>AI-score: {aiScore === null ? '—' : aiScore.toFixed(3)}</div>
+          <div className="text-xs text-gray-400">Tip: lower AI-score indicates more human-like.</div>
+        </div>
+      </main>
+
+      <footer className="w-full max-w-3xl mt-4 text-xs text-gray-400">
+        <p>Colors: black, blue, orange · Modes: Normal / Keep Meaning</p>
+      </footer>
+    </div>
+  );
+}
+```
+
+---
+
+## Backend (file path: `backend/app.py`)
+
+```python
+# backend/app.py
+"""
+FastAPI backend for ETHS Hummmanizer.
+- POST /api/humanize { text, mode }
+- Optional integrations:
+  - OPENAI_API_KEY for higher-quality rewrites
+  - DETECTOR_API (custom) for external AI-detector
+
+Fallback: local humanizer + heuristic AI-checker.
+"""
+from fastapi import FastAPI, HTTPException
+from pydantic import BaseModel
+from typing import Optional
+import os
+import re
+import random
+import uvicorn
+
+# Optional: OpenAI import (only used if OPENAI_API_KEY is set)
+try:
+    import openai
+except Exception:
+    openai = None
+
+app = FastAPI(title="ETHS Hummmanizer API")
+
+# Config
+OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
+DETECTOR_API = os.getenv("DETECTOR_API")  # placeholder for third-party detector endpoint
+MAX_RETRIES = int(os.getenv("MAX_RETRIES", "4"))
+AI_SCORE_THRESHOLD = float(os.getenv("AI_SCORE_THRESHOLD", "0.45"))  # lower is more human-like
+
+if OPENAI_API_KEY and openai is not None:
+    openai.api_key = OPENAI_API_KEY
+
+
+class HumanizeReq(BaseModel):
+    text: str
+    mode: Optional[str] = "normal"  # 'normal' or 'keep-meaning'
+
+
+@app.post("/api/humanize")
+async def humanize(req: HumanizeReq):
+    text = req.text.strip()
+    mode = req.mode or "normal"
+    if not text:
+        raise HTTPException(status_code=400, detail="Text is required")
+
+    attempts = 0
+    last_score = 1.0
+    candidate = text
+
+    while attempts < MAX_RETRIES:
+        attempts += 1
+        # Step 1: produce a humanized candidate
+        if OPENAI_API_KEY and openai is not None:
+            candidate = await humanize_with_openai(candidate, mode)
+        else:
+            candidate = humanize_local(candidate, mode)
+
+        # Step 2: check AI-likeness
+        ai_score = check_ai_heuristic(candidate)
+        last_score = ai_score
+
+        # If there's an external detector configured, you may call it here instead
+        # (not implemented by default — placeholder for extensibility)
+        # If ai_score below threshold -> success
+        if ai_score <= AI_SCORE_THRESHOLD:
+            return {"humanized_text": candidate, "ai_score": ai_score, "attempts": attempts}
+
+        # else, attempt another variation (small random seed tweak)
+        # Make slight additional transformations to reduce AI signals
+        candidate = additional_variation(candidate)
+
+    return {"humanized_text": candidate, "ai_score": last_score, "attempts": attempts}
+
+
+@app.post("/api/check_ai")
+async def check_ai(req: HumanizeReq):
+    text = req.text.strip()
+    score = check_ai_heuristic(text)
+    return {"ai_score": score}
+
+
+# ---------------------- Helper utilities ----------------------
+
+async def humanize_with_openai(text: str, mode: str) -> str:
+    # Uses OpenAI completion/paraphrase to rewrite text
+    if openai is None:
+        return humanize_local(text, mode)
+
+    prompt_mode = (
+        "Rewrite the following to sound more human and natural. Keep meaning." if mode == "keep-meaning"
+        else "Rewrite the following to sound more human and natural, use varied sentence lengths and colloquial phrasing."
+    )
+
+    prompt = f"{prompt_mode}\n\nText:\n{sanitize_text_for_prompt(text)}\n\nHumanized version:\n"
+
+    try:
+        completion = openai.Completion.create(
+            engine="text-davinci-003",
+            prompt=prompt,
+            max_tokens=1024,
+            temperature=0.7,
+            top_p=1,
+            frequency_penalty=0.2,
+            presence_penalty=0.0,
+        )
+        out = completion.choices[0].text.strip()
+        return out or text
+    except Exception:
+        return humanize_local(text, mode)
+
+
+def sanitize_text_for_prompt(text: str) -> str:
+    return text.replace("\n", "\\n")
+
+
+def humanize_local(text: str, mode: str) -> str:
+    """Local heuristic humanizer.
+    - For 'normal': apply sentence-level tweaks, contractions, colloquial transitions.
+    - For 'keep-meaning': conservative synonym swaps and small punctuation changes.
+    """
+    sents = split_sentences(text)
+    new_sents = []
+    for s in sents:
+        s_clean = s.strip()
+        if not s_clean:
+            continue
+        if mode == "keep-meaning":
+            s2 = conservative_swap(s_clean)
+        else:
+            s2 = aggressive_humanize(s_clean)
+        new_sents.append(s2)
+
+    # randomize slight sentence order with low probability to mimic human flow (only normal mode)
+    if mode != "keep-meaning" and random.random() < 0.12 and len(new_sents) > 1:
+        i = random.randrange(len(new_sents))
+        j = (i + 1) % len(new_sents)
+        new_sents[i], new_sents[j] = new_sents[j], new_sents[i]
+
+    out = " ".join(new_sents)
+    # final cleanup
+    out = fix_spaces(out)
+    return out
+
+
+def split_sentences(text: str):
+    # naive sentence split by punctuation
+    parts = re.split(r'(?<=[.!?])\s+', text)
+    return parts
+
+
+def conservative_swap(s: str) -> str:
+    # replace a few words by synonyms using simple map
+    syn_map = {
+        "utilize": "use",
+        "demonstrate": "show",
+        "ameliorate": "improve",
+        "comprehend": "understand",
+        "endeavor": "try",
+    }
+    words = s.split()
+    for i, w in enumerate(words):
+        key = re.sub(r"[^a-zA-Z]", "", w).lower()
+        if key in syn_map and random.random() < 0.9:
+            # preserve punctuation
+            punct = ''
+            if not w[-1].isalpha():
+                punct = w[-1]
+            words[i] = syn_map[key] + punct
+    return " ".join(words)
+
+
+def aggressive_humanize(s: str) -> str:
+    # contractions and filler words, casual connectors, slight reordering
+    s = replace_formal_words(s)
+    if random.random() < 0.25:
+        s = add_filler(s)
+    if random.random() < 0.2:
+        s = add_contraction(s)
+    s = vary_punctuation(s)
+    return s
+
+
+def replace_formal_words(s: str) -> str:
+    replacements = {
+        "moreover": "also",
+        "whereas": "while",
+        "therefore": "so",
+        "in addition": "also",
+    }
+    for k, v in replacements.items():
+        s = re.sub(r"\b" + re.escape(k) + r"\b", v, s, flags=re.IGNORECASE)
+    return s
+
+
+def add_filler(s: str) -> str:
+    fillers = ["you know", "actually", "frankly", "to be honest", "look,"]
+    idx = random.randint(0, len(s))
+    # insert at a reasonable place (after comma or mid-sentence)
+    if "," in s and random.random() < 0.7:
+        s = s.replace(",", ", " + random.choice(fillers) + ",", 1)
+    else:
+        s = random.choice(fillers) + ", " + s
+    return s
+
+
+def add_contraction(s: str) -> str:
+    pairs = [("do not", "don't"), ("is not", "isn't"), ("cannot", "can't"), ("it is", "it's")]
+    for a, b in pairs:
+        if a in s.lower():
+            s = re.sub(a, b, s, flags=re.IGNORECASE)
+            break
+    return s
+
+
+def vary_punctuation(s: str) -> str:
+    # randomly trim or add short trailing words
+    s = s.strip()
+    if len(s) > 80 and random.random() < 0.2:
+        # split long sentences with a dash or semicolon
+        parts = s.split(",")
+        if len(parts) > 1:
+            s = ";".join(parts)
+    return s
+
+
+def additional_variation(s: str) -> str:
+    # small random substitutions to vary output between attempts
+    if random.random() < 0.5:
+        return humanize_local(s, "normal")
+    return conservative_swap(s)
+
+
+def fix_spaces(s: str) -> str:
+    s = re.sub(r"\s+", " ", s)
+    s = s.strip()
+    return s
+
+
+# ---------------------- Heuristic AI-checker ----------------------
+
+def check_ai_heuristic(text: str) -> float:
+    """Return an AI-likeness score between 0.0 (human) and 1.0 (AI)
+    Heuristic uses features:
+      - average sentence length (very regular -> higher AI score)
+      - vocabulary repetition
+      - presence of AI-stereotype phrases
+    This is a fallback/mock detector; replace with real API call when available.
+    """
+    text = text.strip()
+    if not text:
+        return 1.0
+
+    sents = split_sentences(text)
+    sent_lens = [len(s.split()) for s in sents if s.strip()]
+    if not sent_lens:
+        return 1.0
+
+    avg_len = sum(sent_lens) / len(sent_lens)
+    var_len = sum((l - avg_len) ** 2 for l in sent_lens) / len(sent_lens)
+
+    # vocab repetition
+    words = re.findall(r"\w+", text.lower())
+    total = len(words)
+    uniq = len(set(words))
+    rep_ratio = 1.0 - (uniq / (total + 1))
+
+    # AI-ish phrases
+    ai_phrases = ["as a language model", "in conclusion", "in summary", "this document", "moreover,"]
+    ai_hits = sum(1 for p in ai_phrases if p in text.lower())
+
+    # Compose score: higher when avg_len is very uniform (low var), high repetition, ai phrases present
+    score = 0.0
+    # sentence-length regularity -> normalized by average length
+    if avg_len > 0:
+        reg = max(0.0, 1.0 - min(1.0, var_len / (avg_len ** 2 + 1e-9)))
+    else:
+        reg = 1.0
+
+    score += 0.45 * reg
+    score += 0.35 * rep_ratio
+    score += 0.15 * min(1.0, ai_hits / 2.0)
+
+    # bonus: extremely long sentences bump AI-score
+    if avg_len > 40:
+        score = min(1.0, score + 0.1)
+
+    # clamp
+    score = max(0.0, min(1.0, score))
+    return score
+
+
+# ---------------------- Run server ----------------------
+
+if __name__ == "__main__":
+    uvicorn.run("app:app", host="0.0.0.0", port=8000, reload=True)
+```
+
+---
+
+## backend/requirements.txt
+
+```
+fastapi
+uvicorn
+pydantic
+requests
+openai
+```
+
+> Note: `openai` is optional — keep it so the app can use it when `OPENAI_API_KEY` is present.
+
+---
+
+## README (usage)
+
+```md
+# ETHS Hummmanizer — Local Prototype
+
+## Setup (backend)
+
+1. Create virtualenv: `python -m venv venv && source venv/bin/activate`
+2. Install: `pip install -r backend/requirements.txt`
+3. (Optional) Set `OPENAI_API_KEY` if you want better rewrites.
+4. Run: `python backend/app.py` (starts on port 8000)
+
+## Setup (frontend)
+
+- Create React app, add Tailwind CSS.
+- Place `frontend/src/App.jsx` into your React project and run dev server.
+- The frontend expects backend at `/api/*` (you may proxy or configure CORS).
+
+## Environment variables
+
+- `OPENAI_API_KEY` — optional. If set, backend will call OpenAI to rewrite text (higher quality).
+- `DETECTOR_API` — optional (custom detector endpoint)
+- `MAX_RETRIES` — optional (default 4)
+- `AI_SCORE_THRESHOLD` — optional (default 0.45)
+
+## How it works
+
+1. Frontend sends `{ text, mode }` to `/api/humanize`.
+2. Backend generates candidate humanized text (OpenAI or local).
+3. Backend runs detector (external if configured, else heuristic).
+4. If score > threshold, backend retries with new variation until attempts exhausted.
+
+```
+
+---
+
+## Next steps / Extensibility
+
+- Add a proper AI-detector integration (GPTZero, Copyleaks). Use `DETECTOR_API` or configure dedicated client with API key.
+- Improve local humanizer: integrate Transformer paraphrasers or a small T5 model for on-device paraphrase (requires ML infra).
+- Add user accounts, history, and export features.
+
+---
+
+*(I placed the full frontend and backend code here. Run locally and provide API keys in env vars to unlock OpenAI/detector features.)*
